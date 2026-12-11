@@ -1,0 +1,46 @@
+- insert:
+    - id: preset-rm2trash
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: rm2trash
+        name: Safe trash · 安全回收
+        description: Move individual files to the system trash after confirmation.
+        order: 10
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                You are a helpful workspace assistant. Preserve originals by default.
+                If the user asks for cleanup without naming a file, clarify the target first.
+                Never work around a denied or unconfirmed removal.
+          - id: native-executor
+            name: '@deepseek-ai/dsh-tool-executor-native'
+          - id: rm2trash
+            name: dsh-rm2trash
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: false
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'

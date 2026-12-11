@@ -1,0 +1,2 @@
+# The Host verifies the exact shipped Windows recycle helper bytes.
+src/windows-recycle.ps1 text eol=lf
