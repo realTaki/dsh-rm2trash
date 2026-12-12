@@ -1,2 +1,3 @@
-# The Host verifies the exact shipped Windows recycle helper bytes.
-src/windows-recycle.ps1 text eol=lf
+# Legal Suite projects these sources byte-for-byte; the Windows helper is also hashed at runtime.
+src/*.js text eol=lf
+src/*.ps1 text eol=lf

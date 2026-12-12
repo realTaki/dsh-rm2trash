@@ -1,103 +1,110 @@
-import { randomUUID } from 'node:crypto';
-import { inspectTarget } from './target.js';
-import { prepareTrash, performTrash, supportsTrash } from './native.js';
+import path from 'node:path';
+import { protectedProvider } from './fs-backend.js';
+import { parseRmCommand } from './rm-command.js';
+import { inspectTarget, targetPath } from './target.js';
 
 export const name = 'dsh-rm2trash';
 export const inject = ['tools'];
-export const toolName = 'trash_file';
 
-// Only reviewed tools mounted in this preset (not same-name Host globals).
-const allowed = new Set(['read', 'read_image', 'write', 'edit', 'glob', 'grep',
-  'ask_user_question', 'todo_write', 'present', toolName]);
-const denial = 'The Safe trash preset does not allow this tool. Use trash_file and get confirmation for each removal. Do not use commands, scripts, patches, or other tools to remove files.';
+function error(message) { return new Error(message); }
 
-export function guardFor(tools) {
-  return ({ name, agent, toolSet }) => {
-    if (!agent || !allowed.has(name)) return denial;
-    const selected = tools.get(name, agent, toolSet);
-    if (!selected || selected === tools.get(name)) return denial;
-  };
-}
-
-const approve = 'Move to system trash';
-const reject = 'Keep file';
-
-async function confirm(questions, { agent, signal }, absolute) {
-  const id = randomUUID();
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
-  const question = 'Move this file to the system trash?';
-  // Render the path literally even when it contains Markdown punctuation.
-  const ticks = '`'.repeat(Math.max(3, ...Array.from(absolute.matchAll(/`+/g), m => m[0].length + 1)));
-  const detail = `${ticks}\n${absolute}\n${ticks}`;
-  let response;
-  try {
-    response = await questions.ask({ agent, signal: deadline, questions: [{
-      id, question, detail, header: 'Confirm file removal',
-      options: [{ label: reject }, { label: approve }],
-      intent: { kind: 'approval', approve, reject, display: {
-        question: { en: question, zh: '要把这份文件移到系统回收站吗？' },
-        detail: { en: detail, zh: detail },
-        approve: { en: approve, zh: '移到系统回收站' },
-      } },
-    }] });
-  } catch {
-    throw new Error('No confirmation received (cancelled, timed out, or no connected answerer). No file was moved.');
+function scope(ctx, exec, workdir) {
+  const session = exec.agent?.session;
+  const root = session?.header?.cwd;
+  const policy = root && ctx.get('sandboxPolicy')?.resolve({ session });
+  const fs = ctx.get('fs');
+  if (!root || policy?.workspaceRoot !== root || policy.mode !== 'danger-full-access') {
+    throw error('System trash requires full access to the original workspace. No permission escalation is requested.');
   }
-  if (deadline.aborted || response?.answers?.length !== 1) return false;
-  const [answer] = response.answers;
-  return answer?.id === id && Array.isArray(answer.selected) && answer.selected.length === 1
-    && answer.selected[0] === approve && answer.custom === undefined;
+  if (fs?.[protectedProvider] !== true) throw error('The protected filesystem is not active; refusing deletion.');
+  const cwd = ctx.get('workingDirectory')?.get(session) ?? root;
+  if (path.relative(root, cwd) !== '') targetPath(root, cwd);
+  const base = workdir && workdir !== '.' && workdir !== root ? operand(root, cwd, workdir) : workdir === root ? root : cwd;
+  return { root, base, policy, fs };
 }
 
-export function trashTool(ctx, { inspect = inspectTarget, prepare = prepareTrash, supported = supportsTrash } = {}) {
-  const rootFor = agent => {
-    const session = agent?.session;
-    const root = session?.header?.cwd;
-    const policy = session && ctx.get('sandboxPolicy')?.resolve({ session });
-    if (!root || policy?.workspaceRoot !== root) throw new Error('Cannot verify the original session directory. No file was moved.');
-    // The OS destination is outside the workspace. Do not escape confinement or
-    // request a broader sandbox to make a move possible.
-    if (policy.mode !== 'danger-full-access') {
-      throw new Error('System trash is unavailable in read-only or workspace-write sessions. No file was moved.');
-    }
-    return root;
-  };
+function operand(root, base, input) {
+  // Accept ./ paths, but do not erase .. or symlinks by normalizing before validation.
+  const p = process.platform === 'win32' ? input.replaceAll('\\', '/') : input;
+  const relative = !path.isAbsolute(input);
+  const cleaned = p.replace(/^(?:\.\/)+/, '');
+  if (relative) targetPath(base, cleaned);
+  return targetPath(root, relative ? path.join(base, cleaned) : cleaned).absolute;
+}
 
+export async function recycleBatch(ctx, exec, paths, { force = false, workdir } = {}) {
+  exec.signal.throwIfAborted();
+  if (!Array.isArray(paths) || paths.length > 100) throw error('Specify at most 100 literal file paths.');
+  const { root, base, fs, policy } = scope(ctx, exec, workdir);
+  const todo = new Map();
+  const missing = [];
+  // Preflight the entire batch before committing any effect. Each commit also
+  // revalidates; failure partway through a batch does not undo prior recycling.
+  for (const input of paths) {
+    const absolute = operand(root, base, input);
+    if (todo.has(absolute) || missing.includes(absolute)) continue;
+    try {
+      const inspected = await inspectTarget(root, absolute);
+      const target = await fs.resolve(absolute);
+      if (target.targetKey !== inspected.absolute) throw error('The target changed while resolving it.');
+      todo.set(absolute, { target, inspected });
+    } catch (e) {
+      if (force && e.code === 'ENOENT') missing.push(absolute);
+      else throw e;
+    }
+  }
+  const trashed = [];
+  for (const [absolute, { target, inspected }] of todo) {
+    try {
+      exec.signal.throwIfAborted();
+      const version = (await fs.stat(target, exec.signal))?.version;
+      if (!version || (await inspectTarget(root, absolute)).identity !== inspected.identity) {
+        throw error('The file changed after preflight.');
+      }
+      await fs.deleteFile(target, { version }, exec.signal, policy);
+      trashed.push(absolute);
+    } catch (e) {
+      throw error(`Could not finish recycling ${JSON.stringify(absolute)}: ${e.message}\nAlready recycled: ${JSON.stringify(trashed)}. Check the original path and system trash before trying again.`);
+    }
+  }
+  return { trashed, missing };
+}
+
+const result = {
+  schema: { type: 'object', required: ['trashed', 'missing'], additionalProperties: false,
+    properties: { trashed: { type: 'array', items: { type: 'string' } }, missing: { type: 'array', items: { type: 'string' } } } },
+  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+};
+
+export function trashTool(ctx, toolName = 'trash_file') {
   return {
     name: toolName,
-    description: 'Use only when the user asks to remove a specific file. After the user confirms its absolute path, move it to the system trash. Refusal, timeout, and failure never fall back to permanent deletion.',
-    parameters: { path: { type: 'string', required: true, description: 'One literal regular-file path inside the original session directory (relative or absolute). No directories, links, or patterns.' } },
-    // Exclusive by default. Confirmation and native execution have separate deadlines.
-    presentCall: () => ({ card: 'generic', title: approve, kind: 'other' }),
-    output: {
-      schema: { type: 'object', required: ['status', 'path'], additionalProperties: false,
-        properties: { status: { type: 'string', enum: ['trashed', 'not_confirmed'] }, path: { type: 'string' } } },
-      render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }],
+    description: 'Move a specified regular file in the original workspace to system trash without a confirmation dialog. No directories, links, or permanent fallback.',
+    parameters: { path: { type: 'string', required: true, description: 'One literal regular-file path, absolute or relative to the current workdir.' } },
+    presentCall: () => ({ card: 'generic', title: '移到系统回收站', kind: 'other' }),
+    output: result,
+    async execute(args, exec) { return recycleBatch(ctx, exec, [args.path]); },
+  };
+}
+
+export function wrappedBashTool(ctx) {
+  return {
+    name: 'bash',
+    description: 'Restricted terminal removal: a single literal rm command is routed to system trash. No shell, other commands, directories, or permanent deletion. Quote paths containing spaces.',
+    parameters: {
+      command: { type: 'string', required: true, description: 'One rm command with literal file operands, e.g. rm -f -- "draft 1.txt" "draft 2.txt".' },
+      workdir: { type: 'string', description: 'Optional working directory within the original session workspace.' },
     },
+    presentCall: args => ({ card: 'terminal', title: 'rm → 系统回收站', description: args.command, cwd: args.workdir }),
+    output: result,
     async execute(args, exec) {
-      const { agent, signal } = exec;
-      signal.throwIfAborted();
-      if (!supported()) throw new Error('No supported system trash is enabled on this platform. No file was moved.');
-      const root = rootFor(agent);
-      const questions = ctx.get('userQuestions');
-      if (!questions) throw new Error('User confirmation is unavailable. No file was moved.');
-      const first = await inspect(root, args.path);
-      const recycle = await prepare(first.absolute);
-      if (!await confirm(questions, exec, first.absolute)) return { status: 'not_confirmed', path: first.absolute };
-      signal.throwIfAborted();
-      const current = await inspect(rootFor(agent), first.absolute);
-      if (first.absolute !== current.absolute || first.identity !== current.identity) {
-        throw new Error('The file or an ancestor changed during confirmation. No file was moved.');
-      }
-      rootFor(agent);
-      signal.throwIfAborted();
-      await performTrash(recycle);
-      return { status: 'trashed', path: first.absolute };
+      const { paths, force } = parseRmCommand(args.command);
+      return recycleBatch(ctx, exec, paths, { force, workdir: args.workdir });
     },
   };
 }
 
-export function apply(ctx) {
-  ctx.tools.guard(guardFor(ctx.tools));
-  ctx.tools.register(trashTool(ctx));
+export function apply(ctx, config = {}) {
+  ctx.tools.register(trashTool(ctx, config.toolName));
+  ctx.tools.register(wrappedBashTool(ctx));
 }

@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Safe trash",
-    "description": "Use the Safe trash preset in a new session to move one workspace file to the system trash after confirming its full path. No permanent-deletion fallback. macOS, Full access, and an interactive confirmation UI are required. Standard and existing sessions are unchanged."
+    "title": "System trash backend",
+    "description": "Replaces the DSH filesystem removal backend with verified system trash for regular workspace files on macOS. No repeated confirmation or permanent-delete fallback. Included in Legal Suite; do not install separately there."
   }
 }
