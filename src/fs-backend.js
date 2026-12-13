@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { unlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -9,6 +10,8 @@ export const runtimeVersion = '0.2.2-rc.5';
 export const name = 'rm2trash-fs';
 export const inject = ['sandboxPolicy'];
 export const protectedProvider = Symbol('rm2trash provider');
+// Not part of ctx.fs's public contract. Only the explicit adapter calls it.
+export const permanentlyDeleteFile = Symbol('rm2trash permanent removal');
 
 export function harnessRequire() {
   const anchor = process.resourcesPath
@@ -36,7 +39,7 @@ export function createTrashFileSystem(SandboxedFileSystem, FsError, {
   function checkPolicy(policy, signal) {
     signal?.throwIfAborted();
     if (policy?.mode !== 'danger-full-access' || !policy.workspaceRoot) {
-      throw new FsError('Moving to system trash requires a verified workspace and full access; no escalation is requested.', 'FS_SANDBOX_DENIED');
+      throw new FsError('File removal requires a verified workspace and full access; no escalation is requested.', 'FS_SANDBOX_DENIED');
     }
     if (!supported()) throw new FsError('System trash is not supported on this platform.', 'FS_IO_ERROR');
   }
@@ -51,9 +54,19 @@ export function createTrashFileSystem(SandboxedFileSystem, FsError, {
         throw new Error('rm2trash: unsupported filesystem commit seam');
       }
       this.internals = Object.freeze({ ...this.internals, removeFile: async absolute => {
-        const policy = this[operationPolicy].getStore();
-        if (!policy?.workspaceRoot) throw new Error('Missing rm2trash commit policy');
+        const operation = this[operationPolicy].getStore();
+        if (!operation?.policy?.workspaceRoot) throw new Error('Missing rm2trash commit policy');
+        const { policy, permanent, signal } = operation;
         const first = await inspect(policy.workspaceRoot, absolute);
+        if (permanent) {
+          if (first.absolute !== permanent.absolute || first.identity !== permanent.identity) {
+            throw new Error('The file or its parent changed before permanent deletion.');
+          }
+          signal?.throwIfAborted();
+          // Only the explicit adapter can reach here. Unlink one name; never recurse.
+          await unlink(first.absolute);
+          return;
+        }
         const recycle = await prepare(first.absolute);
         const last = await inspect(policy.workspaceRoot, first.absolute);
         if (first.absolute !== last.absolute || first.identity !== last.identity) {
@@ -67,14 +80,23 @@ export function createTrashFileSystem(SandboxedFileSystem, FsError, {
 
     async deleteFile(target, expected, signal, policy = this.ctx.sandboxPolicy.resolve()) {
       checkPolicy(policy, signal);
-      return this[operationPolicy].run(policy, () => super.deleteFile(target, expected, signal, policy));
+      return this[operationPolicy].run({ policy }, () => super.deleteFile(target, expected, signal, policy));
+    }
+
+    async [permanentlyDeleteFile](target, expected, permanent, signal, policy) {
+      checkPolicy(policy, signal);
+      if (process.getuid?.() === 0) throw new FsError('Refusing permanent deletion as root.', 'FS_PERMISSION_DENIED');
+      if (!expected?.version || !permanent?.identity || permanent.absolute !== target.targetKey) {
+        throw new FsError('Permanent deletion requires a version and preflight identity for the exact file.', 'FS_IO_ERROR');
+      }
+      return this[operationPolicy].run({ policy, permanent, signal }, () => super.deleteFile(target, expected, signal, policy));
     }
 
     async moveFile(source, destination, options, signal, policy = this.ctx.sandboxPolicy.resolve()) {
       checkPolicy(policy, signal);
       // Reject an ineligible source before the upstream move publishes a copy.
       await inspect(policy.workspaceRoot, source.targetKey);
-      return this[operationPolicy].run(policy, () => super.moveFile(source, destination, options, signal, policy));
+      return this[operationPolicy].run({ policy }, () => super.moveFile(source, destination, options, signal, policy));
     }
   };
 }

@@ -69,7 +69,8 @@ test('unsafe shell syntax, bad members of a batch, and a stock provider never di
   await h.add('dir/inside.txt');
   const bash = wrappedBashTool(h.ctx);
   for (const command of ['rm valid.txt; true', 'rm valid.txt missing', 'rm -rf valid.txt dir',
-    'rm valid.txt ../outside', 'rm *.txt', 'node ignored.js', 'git clean -f', 'Remove-Item valid.txt']) {
+    'rm valid.txt ../outside', 'rm *.txt', 'rm --permanent -- valid.txt',
+    'node ignored.js', 'git clean -f', 'Remove-Item valid.txt']) {
     await assert.rejects(bash.execute({ command }, h.exec));
   }
   await assert.rejects(bash.execute({ command: 'rm valid.txt', workdir: 'dir/..' }, h.exec));

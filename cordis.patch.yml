@@ -1,8 +1,13 @@
-# Standalone composition for integrators. dsh-for-law ships this backend in
-# its own bundle; do not also install this bundle into that profile.
+# Standalone composition. Legal Suite already integrates this backend and
+# its own scoped adapter; do not install both bundles in the same profile.
 - id: fs-sandbox
   name: '@deepseek-ai/dsh-fs-sandbox'
   disabled: true
 - insert:
     - id: rm2trash-fs
       name: 'dsh-rm2trash/fs-backend'
+    - id: rm2trash-tools
+      name: 'dsh-rm2trash'
+      config:
+        toolName: rm2trash_file
+        bashToolName: rm2trash_rm

@@ -77,9 +77,19 @@ export function parseRmCommand(raw) {
     throw new SyntaxError('Expected rm, /bin/rm, /usr/bin/rm, or command rm.');
   }
 
-  const result = { paths: [], force: false, recursive: false, directory: false };
+  const start = prefixed ? 2 : 1;
+  const result = { paths: [], force: false, recursive: false, directory: false, permanent: false };
+  if (words[start]?.bare && words[start].text === '--permanent') {
+    if (!words[start + 1]?.bare || words[start + 1].text !== '--') {
+      throw new SyntaxError('Permanent deletion requires exactly rm --permanent -- <literal paths>, with no other options.');
+    }
+    const paths = words.slice(start + 2).map(word => word.text);
+    if (!paths.length || paths.some(path => !path)) throw new SyntaxError('Name at least one nonempty file path.');
+    return { ...result, paths, permanent: true };
+  }
+
   let literalOperands = false;
-  for (let i = prefixed ? 2 : 1; i < words.length; ++i) {
+  for (let i = start; i < words.length; ++i) {
     const { text } = words[i];
     if (!text) throw new SyntaxError('Empty path in rm command.');
     if (literalOperands || text === '-' || !text.startsWith('-')) {
@@ -89,7 +99,7 @@ export function parseRmCommand(raw) {
     } else if (text === '--') {
       literalOperands = true;
     } else {
-      if (!/^-[frRd]+$/.test(text)) throw new SyntaxError('Only rm options -f, -r, -R, and -d are supported.');
+      if (!/^-[frRd]+$/.test(text)) throw new SyntaxError('Unsupported rm option. Use -f, -r, -R, -d for recoverable removal, or exactly rm --permanent -- <literal paths>.');
       if (text.includes('f')) result.force = true;
       if (text.includes('r') || text.includes('R')) result.recursive = true;
       if (text.includes('d')) result.directory = true;

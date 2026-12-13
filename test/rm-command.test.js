@@ -3,7 +3,7 @@ import test from 'node:test';
 import { parseRmCommand } from '../src/rm-command.js';
 
 function expected(paths, flags = {}) {
-  return { paths, force: false, recursive: false, directory: false, ...flags };
+  return { paths, force: false, recursive: false, directory: false, permanent: false, ...flags };
 }
 
 function rejectAll(commands) {
@@ -26,6 +26,20 @@ test('supports individual or grouped short flags and literal hyphen operands aft
     expected(['-memo', '--', '-f', 'ordinary'], { force: true, recursive: true, directory: true }));
   assert.deepEqual(parseRmCommand('rm - file ./-flag'), expected(['-', 'file', './-flag']));
   assert.deepEqual(parseRmCommand('rm "-d" "--" "-folder"'), expected(['-folder'], { directory: true }));
+});
+
+test('permanent mode requires an exact bare flag and delimiter before literal operands', () => {
+  for (const command of ['rm', '/bin/rm', '/usr/bin/rm', 'command rm']) {
+    assert.deepEqual(parseRmCommand(`${command} --permanent -- "draft one.txt" -r`),
+      expected(['draft one.txt', '-r'], { permanent: true }));
+  }
+  assert.deepEqual(parseRmCommand('rm -- --permanent'), expected(['--permanent']));
+  rejectAll([
+    'rm --permanent a', 'rm "--permanent" -- a', 'rm --perm -- a', 'rm --permanent=true -- a',
+    'rm --permanent\\ -- a', 'rm --permanent "--" a', 'rm --permanent -f -- a', 'rm -rf --permanent -- a',
+    'rm --permanent --permanent -- a', 'rm file --permanent -- a', 'rm --permanent --', 'rm --permanent -- ""',
+    'rm --permanent -- *.txt', 'rm --permanent -- a;b',
+  ]);
 });
 
 test('preserves literal whitespace and joins adjacent quoted and unquoted fragments', () => {

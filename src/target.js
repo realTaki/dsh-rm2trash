@@ -1,7 +1,7 @@
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
-// Reject invisible controls and syntax that would make a single-file confirmation ambiguous.
+// Reject invisible controls and ambiguous path syntax before displaying or removing a file.
 const unsafe = /[\p{Cc}\p{Cf}\u2028\u2029\uD800-\uDFFF*?]/u;
 const trashDirectory = /^(?:\.trash(?:es|-\d+)?|\$recycle\.bin)$/i;
 const windowsDevice = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i;

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "System trash backend",
-    "description": "Replaces the DSH filesystem removal backend with verified system trash for regular workspace files on macOS. No repeated confirmation or permanent-delete fallback. Included in Legal Suite; do not install separately there."
+    "description": "Moves eligible workspace files to macOS Trash by default. The restricted removal tool requires an explicit --permanent -- command to skip Trash. Included in Legal Suite; do not install it separately there."
   }
 }

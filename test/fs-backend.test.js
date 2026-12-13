@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { createTrashFileSystem, harnessRequire, protectedProvider, runtimeVersion } from '../src/fs-backend.js';
+import { createTrashFileSystem, harnessRequire, permanentlyDeleteFile, protectedProvider, runtimeVersion } from '../src/fs-backend.js';
+import { wrappedBashTool } from '../src/index.js';
+import { inspectTarget } from '../src/target.js';
 
 const installed = { skip: process.env.DSH_INSTALL_DIR || process.resourcesPath ? false : 'DSH installation is not available' };
 const fullAccess = 'danger-full-access';
@@ -37,14 +39,14 @@ function mountPolicy(ctx, workspaceRoot, mode = fullAccess) {
   return policy;
 }
 
-async function fixture(t, { supported = () => true, mode, onPrepare, recycle } = {}) {
+async function fixture(t, { supported = () => true, mode, onPrepare, recycle, inspect } = {}) {
   const { Context, SandboxedFileSystem, FsError } = await runtime();
   const { parent, root, bin } = await workspace(t);
   const calls = [];
   const ctx = new Context();
   const policy = mountPolicy(ctx, root, mode);
   const Provider = createTrashFileSystem(SandboxedFileSystem, FsError, {
-    supported,
+    supported, inspect,
     async prepare(absolute) {
       calls.push(['prepare', absolute]);
       await onPrepare?.(absolute);
@@ -200,7 +202,89 @@ test('recycler failure is typed, with no fallback or retry and a partial move ou
   await absent(join(bin, 'source.txt'));
 });
 
-test('standalone patch replaces the shipped filesystem row in an isolated rc.5 EntryTree', installed, async t => {
+const irreversible = { skip: installed.skip || (process.getuid?.() === 0 ? 'permanent deletion is disabled as root' : false) };
+
+test('explicit rm unlinks only preflighted files; force and flag-like filenames still recycle', irreversible, async t => {
+  const { fs, policy, calls, root, bin } = await fixture(t);
+  const session = { header: { cwd: root } };
+  const ctx = { get: key => ({ fs, sandboxPolicy: { resolve: () => policy } })[key] };
+  const bash = wrappedBashTool(ctx);
+  const invoke = (command, signal = new AbortController().signal) => bash.execute({ command }, { agent: { session }, signal });
+  const a = join(root, 'draft one.txt');
+  const b = join(root, 'draft-two.txt');
+  const flag = join(root, '--permanent');
+  const ordinary = join(root, 'ordinary.txt');
+  const dir = join(root, 'directory');
+  await Promise.all([a, b, flag, ordinary].map(path => writeFile(path, 'fixture')));
+  await mkdir(dir);
+  const alias = join(root, 'hard-link');
+  await link(b, alias);
+  if (process.platform !== 'win32') await symlink(b, join(root, 'symbolic-link'));
+  for (const operand of ['missing', 'directory', 'hard-link', '../out', ...(process.platform === 'win32' ? [] : ['symbolic-link'])]) {
+    await assert.rejects(invoke(`rm --permanent -- "draft one.txt" ${operand}`));
+    assert.equal(await readFile(a, 'utf8'), 'fixture');
+  }
+  const cancelled = new AbortController();
+  cancelled.abort();
+  await assert.rejects(invoke('rm --permanent -- "draft one.txt"', cancelled.signal));
+  policy.mode = 'read-only';
+  await assert.rejects(invoke('rm --permanent -- "draft one.txt"'), /requires full access/);
+  policy.mode = fullAccess;
+  assert.deepEqual(calls, []);
+
+  // Replace the multiply linked fixture with a single-link file of its own.
+  await rename(b, join(root, 'original-draft-two.txt'));
+  await writeFile(b, 'new fixture', { flag: 'wx' });
+  assert.deepEqual(await invoke('rm --permanent -- "draft one.txt" draft-two.txt draft-two.txt'), { permanentlyDeleted: [a, b] });
+  await Promise.all([a, b, join(bin, basename(a)), join(bin, basename(b))].map(absent));
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await invoke('rm -rf -- ordinary.txt --permanent missing'), {
+    trashed: [ordinary, flag], missing: [join(root, 'missing')],
+  });
+  assert.equal(await readFile(join(bin, '--permanent'), 'utf8'), 'fixture');
+  assert.equal(await readFile(alias, 'utf8'), 'fixture');
+});
+
+test('permanent batch stops on a late failure and reports only completed removals', irreversible, async t => {
+  let later;
+  const { fs, policy, calls, root, bin } = await fixture(t, {
+    inspect(root, path) {
+      if (path === later) throw new Error('fixture commit refused');
+      return inspectTarget(root, path);
+    },
+  });
+  const session = { header: { cwd: root } };
+  const ctx = { get: key => ({ fs, sandboxPolicy: { resolve: () => policy } })[key] };
+  const first = join(root, 'first.txt');
+  later = join(root, 'later.txt');
+  const last = join(root, 'last.txt');
+  await Promise.all([first, later, last].map(path => writeFile(path, 'fixture')));
+  await assert.rejects(wrappedBashTool(ctx).execute({ command: 'rm --permanent -- first.txt later.txt last.txt' },
+    { agent: { session }, signal: new AbortController().signal }),
+  error => error.message.includes('fixture commit refused') && error.message.includes(`Already permanently deleted: ${JSON.stringify([first])}.`));
+  await Promise.all([first, join(bin, basename(first))].map(absent));
+  assert.deepEqual(await Promise.all([later, last].map(path => readFile(path, 'utf8'))), ['fixture', 'fixture']);
+  assert.deepEqual(calls, []);
+});
+
+test('explicit provider refuses stale versions and stale identities at the locked removal seam', irreversible, async t => {
+  const { fs, FsError, policy, calls, root } = await fixture(t);
+  const path = join(root, 'changed.txt');
+  await writeFile(path, 'before');
+  const initial = await inspectTarget(root, path);
+  const target = await fs.resolve(path);
+  const staleVersion = (await fs.stat(target)).version;
+  await writeFile(path, 'updated contents');
+  await assert.rejects(fs[permanentlyDeleteFile](target, { version: staleVersion }, initial, undefined, policy),
+    fsError(FsError, 'FS_STALE_VERSION'));
+  const { version } = await fs.stat(target);
+  await assert.rejects(fs[permanentlyDeleteFile](target, { version }, initial, undefined, policy),
+    fsError(FsError, 'FS_IO_ERROR', /changed before permanent deletion/));
+  assert.deepEqual(calls, []);
+  assert.equal(await readFile(path, 'utf8'), 'updated contents');
+});
+
+test('standalone patch mounts the replacement filesystem and isolated tool names in an rc.5 EntryTree', installed, async t => {
   const { Context, SandboxedFileSystem, FsError, require, resolve, load } = await runtime();
   const [boot, { default: Loader, EntryTree }, { entryListSchema }, { auditRows }] = await Promise.all([
     load('dsh-app-boot'), load('cordis-plugin-loader'), load('cordis-plugin-include'), load('dsh-agent-preset-registry'),
@@ -224,11 +308,19 @@ test('standalone patch replaces the shipped filesystem row in an isolated rc.5 E
   assert.equal(replacement.disabled ?? false, false);
   const replacementModule = new URL(manifest.exports['./fs-backend'], bundle).href;
   const { root } = await workspace(t);
+  const toolModule = new URL(manifest.exports['.'], bundle).href;
   const path = join(root, 'unmodified.txt');
   await writeFile(path, 'fixture');
   const ctx = new Context();
   ctx.baseUrl = resolve('@deepseek-ai/dsh/package.json');
   mountPolicy(ctx, root, 'read-only'); // Do not invoke a native recycler in this test.
+  const prompt = ctx.plugin((await load('dsh-system-prompt')).default);
+  await prompt.await();
+  t.after(() => prompt.dispose());
+  const { default: ToolsService, validateJsonSchemaValue } = await load('dsh-tools');
+  const toolRegistry = ctx.plugin(ToolsService);
+  await toolRegistry.await();
+  t.after(() => toolRegistry.dispose());
   const loader = ctx.plugin(Loader);
   try {
     await loader.await();
@@ -237,12 +329,19 @@ test('standalone patch replaces the shipped filesystem row in an isolated rc.5 E
     const tree = new EntryTree(owner.ctx);
     try {
       await tree.root.update(rows.map(row => ({ ...row,
-        name: row === replacement ? replacementModule : resolve(row.name),
+        name: row === replacement ? replacementModule : row.name === manifest.name ? toolModule : resolve(row.name),
       })));
       await tree.await();
       assert.deepEqual(await auditRows(tree), { failed: [], pending: [] });
       assert.equal([...tree.entries()].length, rows.length);
       const fs = ctx.get('fs');
+      const tools = ctx.get('tools');
+      const adapter = tools.get('rm2trash_rm');
+      assert.equal(adapter?.name, 'rm2trash_rm');
+      assert.equal(tools.get('rm2trash_file')?.name, 'rm2trash_file');
+      validateJsonSchemaValue(adapter.output.schema, { trashed: [path], missing: [] });
+      validateJsonSchemaValue(adapter.output.schema, { permanentlyDeleted: [path] });
+      assert.equal(tools.get('bash'), undefined);
       assert.ok(fs instanceof SandboxedFileSystem);
       assert.equal(fs[protectedProvider], true);
       assert.equal(fs.sandboxMode, 'read-only');
