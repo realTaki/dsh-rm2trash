@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { link, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -78,7 +77,7 @@ async function absent(path) {
   await assert.rejects(readFile(path), { code: 'ENOENT' });
 }
 
-test('mounted rc.5 provider recycles a version-checked deletion and returns the original basis', installed, async t => {
+test('mounted provider recycles a version-checked deletion and returns the original basis', installed, async t => {
   const { fs, calls, root, bin } = await fixture(t);
   const name = '草稿 [1].txt';
   const path = join(root, name);
@@ -150,7 +149,7 @@ test('revalidation after recycler preparation prevents recycling a changed file'
   await absent(join(bin, 'changed.txt'));
 });
 
-test('move publishes the destination, then recycles its source once with rc.5 outcomes', installed, async t => {
+test('move publishes the destination, then recycles its source once with native outcomes', installed, async t => {
   const { fs, calls, root, bin } = await fixture(t, {
     async recycle(absolute, binPath) {
       assert.equal(await readFile(join(root, 'dest.txt'), 'utf8'), 'source\n');
@@ -284,21 +283,20 @@ test('explicit provider refuses stale versions and stale identities at the locke
   assert.equal(await readFile(path, 'utf8'), 'updated contents');
 });
 
-test('standalone patch mounts the replacement filesystem and isolated tool names in an rc.5 EntryTree', installed, async t => {
+test('standalone patch mounts the replacement filesystem and isolated tool names in a native EntryTree', installed, async t => {
   const { Context, SandboxedFileSystem, FsError, require, resolve, load } = await runtime();
-  const [boot, { default: Loader, EntryTree }, { entryListSchema }, { auditRows }] = await Promise.all([
+  const [boot, { default: Loader, EntryTree }, { parseEntryYaml }, { auditRows }] = await Promise.all([
     load('dsh-app-boot'), load('cordis-plugin-loader'), load('cordis-plugin-include'), load('dsh-agent-preset-registry'),
   ]);
-  const yaml = createRequire(resolve('@deepseek-ai/dsh-app-boot'))('js-yaml');
   const manifest = JSON.parse(await readFile(new URL('package.json', bundle), 'utf8'));
   assert.equal(boot.getDshRuntimeVersion(), runtimeVersion);
   assert.equal(boot.evaluatePluginCompatibility(manifest), undefined);
   const basePath = require.resolve('@deepseek-ai/dsh-base/package.json');
   const baseText = await readFile(join(dirname(basePath), require(basePath).dsh.bundle.patch), 'utf8');
-  const base = yaml.load(baseText, { schema: entryListSchema });
+  const base = parseEntryYaml(baseText);
   const baseFs = base.flatMap(patch => patch.insert ?? []).find(row => row.name === '@deepseek-ai/dsh-fs-sandbox');
   assert.ok(baseFs);
-  const patch = yaml.load(await readFile(new URL(manifest.dsh.bundle.patch, bundle), 'utf8'));
+  const patch = parseEntryYaml(await readFile(new URL(manifest.dsh.bundle.patch, bundle), 'utf8'));
   const warnings = [];
   const rows = boot.composeEntries([[{ insert: [baseFs] }], patch], message => warnings.push(message));
   assert.deepEqual(warnings, []);
@@ -314,13 +312,15 @@ test('standalone patch mounts the replacement filesystem and isolated tool names
   const ctx = new Context();
   ctx.baseUrl = resolve('@deepseek-ai/dsh/package.json');
   mountPolicy(ctx, root, 'read-only'); // Do not invoke a native recycler in this test.
-  const prompt = ctx.plugin((await load('dsh-system-prompt')).default);
-  await prompt.await();
-  t.after(() => prompt.dispose());
-  const { default: ToolsService, validateJsonSchemaValue } = await load('dsh-tools');
-  const toolRegistry = ctx.plugin(ToolsService);
-  await toolRegistry.await();
-  t.after(() => toolRegistry.dispose());
+  const services = [];
+  t.after(async () => { for (const fiber of services.reverse()) await fiber.dispose(); });
+  for (const id of ['dsh-session-data-persisted', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', 'dsh-tool-registry-native']) {
+    const module = await load(id);
+    const fiber = ctx.plugin(module.default ?? module);
+    services.push(fiber);
+    await fiber.await();
+  }
+  const { validateJsonSchemaValue } = await load('dsh-tools');
   const loader = ctx.plugin(Loader);
   try {
     await loader.await();

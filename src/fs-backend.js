@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { inspectTarget } from './target.js';
 import { prepareTrash, performTrash, supportsTrash } from './native.js';
 
-export const runtimeVersion = '0.2.2-rc.5';
+export const runtimeVersion = '0.3.0-rc.2';
 export const name = 'rm2trash-fs';
 export const inject = ['sandboxPolicy'];
 export const protectedProvider = Symbol('rm2trash provider');
@@ -26,7 +26,8 @@ export function harnessRequire() {
   return require;
 }
 
-// DSH rc.5's LocalFileSystem `internals.removeFile` is a test seam, not a public
+// In 0.3.0-rc.2 LocalFileSystem forwards internals to the shared fileOperation
+// for every request. Its `removeFile` hook is a test seam, not a public
 // extension contract. Replace the backend, not Node's fs or the stock instance.
 // Keep upstream checks, version guards, locks, atomic publication, and outcomes.
 export function createTrashFileSystem(SandboxedFileSystem, FsError, {
@@ -50,7 +51,8 @@ export function createTrashFileSystem(SandboxedFileSystem, FsError, {
 
     constructor(ctx, config) {
       super(ctx, config);
-      if (!this.internals || Object.hasOwn(this.internals, 'removeFile')) {
+      if (!this.internals || Object.hasOwn(this.internals, 'removeFile') ||
+          typeof this.files?.deleteFile !== 'function' || typeof this.files?.moveFile !== 'function') {
         throw new Error('rm2trash: unsupported filesystem commit seam');
       }
       this.internals = Object.freeze({ ...this.internals, removeFile: async absolute => {
